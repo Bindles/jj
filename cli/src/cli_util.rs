@@ -1544,6 +1544,10 @@ impl WorkspaceOperationRunner {
         self.user_repo.repo()
     }
 
+    pub fn user_repo(&self) -> &ReadonlyUserRepo {
+        &self.user_repo
+    }
+
     pub fn env(&self) -> &Arc<WorkspaceEnvironment> {
         &self.env
     }
@@ -1567,7 +1571,7 @@ impl WorkspaceOperationRunner {
 
     /// Starts a transaction on the current repo, with this workspace's name
     /// and the operation attributes from [`RunnerOptions`].
-    fn start_transaction(&self) -> Transaction {
+    pub fn start_transaction(&self) -> Transaction {
         self.options
             .start_transaction(self.user_repo.repo(), self.workspace.workspace_name())
     }
@@ -2522,19 +2526,19 @@ impl WorkspaceCommandHelper {
     }
 
     pub fn repo(&self) -> &Arc<ReadonlyRepo> {
-        self.runner.user_repo.repo()
+        self.runner.repo()
     }
 
     pub fn repo_path(&self) -> &Path {
-        self.runner.workspace.repo_path()
+        self.runner.workspace().repo_path()
     }
 
     pub fn workspace(&self) -> &Workspace {
-        &self.runner.workspace
+        self.runner.workspace()
     }
 
     pub fn working_copy(&self) -> &dyn WorkingCopy {
-        self.runner.workspace.working_copy()
+        self.runner.workspace().working_copy()
     }
 
     pub fn env(&self) -> &WorkspaceCommandEnvironment {
@@ -2542,11 +2546,11 @@ impl WorkspaceCommandHelper {
     }
 
     pub fn workspace_root(&self) -> &Path {
-        self.runner.workspace.workspace_root()
+        self.runner.workspace().workspace_root()
     }
 
     pub fn workspace_name(&self) -> &WorkspaceName {
-        self.runner.workspace.workspace_name()
+        self.runner.workspace().workspace_name()
     }
 
     pub fn working_copy_shared_with_git(&self) -> bool {
@@ -2817,7 +2821,7 @@ impl WorkspaceCommandHelper {
     }
 
     pub fn id_prefix_context(&self) -> &IdPrefixContext {
-        self.runner.user_repo.id_prefix_context()
+        self.runner.user_repo().id_prefix_context()
     }
 
     /// Adds hyperlink overrides for `jj arrange`, since they do not work in the
@@ -2883,7 +2887,7 @@ impl WorkspaceCommandHelper {
     /// Creates operation template language environment for this workspace.
     pub fn operation_template_language(&self) -> OperationTemplateLanguage {
         OperationTemplateLanguage::new(
-            self.runner.workspace.repo_loader(),
+            self.runner.workspace().repo_loader(),
             Some(self.repo().op_id()),
             self.env.cwd(),
             self.env.operation_template_extensions(),
@@ -2951,7 +2955,7 @@ impl WorkspaceCommandHelper {
         let immutable_expr = self
             .env
             .base
-            .resolve_immutable_expression(repo, self.runner.options.ignore_immutable)
+            .resolve_immutable_expression(repo, self.runner.options().ignore_immutable)
             .await?;
         let Some(commit_id) = immutable_expr
             .intersection(to_rewrite_expr)
@@ -3010,11 +3014,8 @@ impl WorkspaceCommandHelper {
     }
 
     pub fn start_transaction(&mut self) -> WorkspaceCommandTransaction<'_> {
-        let tx = self
-            .runner
-            .options
-            .start_transaction(self.repo(), self.workspace_name());
-        let id_prefix_context = self.runner.user_repo.id_prefix_context().clone();
+        let tx = self.runner.start_transaction();
+        let id_prefix_context = self.runner.user_repo().id_prefix_context().clone();
         WorkspaceCommandTransaction {
             helper: self,
             tx,
