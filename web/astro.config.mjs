@@ -20,9 +20,9 @@ export default defineConfig({
 		remarkPlugins: [
 			remarkGfm,
 			remarkDirective,
-			remarkHeadingId,
 			[remarkIncludeMarkdown, { basePath: docsDir }],
 			[remarkYamlTable, { basePath: docsDir }],
+			remarkHeadingId,
 			remarkStableHeadingId,
 		],
 	},
