@@ -44,6 +44,7 @@ mod next;
 mod operation;
 mod parallelize;
 mod prev;
+mod purge;
 mod rebase;
 mod redo;
 mod resolve;
@@ -141,6 +142,8 @@ enum Command {
     Operation(operation::OperationCommand),
     Parallelize(parallelize::ParallelizeArgs),
     Prev(prev::PrevArgs),
+    #[command(alias = "clean")]
+    Purge(purge::PurgeArgs),
     Rebase(rebase::RebaseArgs),
     Redo(redo::RedoArgs),
     Resolve(resolve::ResolveArgs),
@@ -207,6 +210,7 @@ pub async fn run_command(ui: &mut Ui, command_helper: &CommandHelper) -> Result<
         Command::Operation(args) => operation::cmd_operation(ui, command_helper, args).await,
         Command::Parallelize(args) => parallelize::cmd_parallelize(ui, command_helper, args).await,
         Command::Prev(args) => prev::cmd_prev(ui, command_helper, args).await,
+        Command::Purge(args) => purge::cmd_purge(ui, command_helper, args).await,
         Command::Rebase(args) => rebase::cmd_rebase(ui, command_helper, args).await,
         Command::Redo(args) => redo::cmd_redo(ui, command_helper, args).await,
         Command::Resolve(args) => resolve::cmd_resolve(ui, command_helper, args).await,

@@ -104,6 +104,9 @@ use jj_working_copy::gitignore::GitIgnoreFile;
 use jj_working_copy::working_copy::CheckoutError;
 use jj_working_copy::working_copy::CheckoutStats;
 use jj_working_copy::working_copy::LockedWorkingCopy;
+use jj_working_copy::working_copy::PurgeError;
+use jj_working_copy::working_copy::PurgeOptions;
+use jj_working_copy::working_copy::PurgeStats;
 use jj_working_copy::working_copy::ResetError;
 use jj_working_copy::working_copy::SnapshotError;
 use jj_working_copy::working_copy::SnapshotOptions;
@@ -1492,6 +1495,181 @@ impl TreeState {
         Ok((is_dirty, stats))
     }
 
+    /// Deletes untracked files from the working copy.
+    ///
+    /// The working copy should be snapshotted before calling this method so
+    /// that files that should be tracked are recorded in `file_states`.
+    #[instrument(skip_all)]
+    pub async fn purge(&self, options: &PurgeOptions<'_>) -> Result<PurgeStats, PurgeError> {
+        let sparse_matcher = self.sparse_matcher();
+        let matcher = IntersectionMatcher::new(sparse_matcher.as_ref(), options.matcher);
+        let git_ignore_file_name = RepoPathComponent::new(".gitignore").expect("static string");
+        let root_dir = RepoPathBuf::root();
+        let root_disk_dir = self.working_copy_path.clone();
+        let root_git_ignore = if let Some(contents) = read_gitignore(
+            &self.store,
+            &self.tree,
+            sparse_matcher.as_ref(),
+            &root_disk_dir,
+            &root_dir,
+            git_ignore_file_name,
+        )
+        .await?
+        {
+            let ignore_disk_path = root_disk_dir.join(git_ignore_file_name.as_internal_str());
+            options
+                .base_ignores
+                .chain(&root_dir, &ignore_disk_path, &contents)?
+        } else {
+            options.base_ignores.clone()
+        };
+        let root_entries = read_purge_dir(&root_disk_dir)?;
+        let mut stack = vec![PurgeDirFrame {
+            dir: root_dir,
+            disk_dir: root_disk_dir,
+            git_ignore: root_git_ignore,
+            ignored_dir: false,
+            removed_files: 0,
+            entries: root_entries.into_iter(),
+        }];
+        let mut stats = PurgeStats::default();
+        while !stack.is_empty() {
+            let top = stack.len() - 1;
+            let Some(entry) = stack[top].entries.next() else {
+                let frame = stack.pop().unwrap();
+                if !frame.dir.is_root()
+                    && frame.removed_files > 0
+                    && !options.dry_run
+                    && self.file_states().prefixed(&frame.dir).is_empty()
+                {
+                    // Remove directories that became empty, but leave
+                    // directories that still contain tracked or unpurged files.
+                    let _unused = fs::remove_dir(&frame.disk_dir);
+                }
+                if let Some(parent) = stack.last_mut() {
+                    parent.removed_files += frame.removed_files;
+                }
+                continue;
+            };
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(PurgeError::Other {
+                        message: format!("Failed to stat file {}", entry.path().display()),
+                        err: err.into(),
+                    });
+                }
+            };
+            let Some(name_string) = entry.file_name().into_string().ok() else {
+                // Invalid UTF-8 paths can't be represented as RepoPath.
+                continue;
+            };
+            if RESERVED_DIR_NAMES.contains(&name_string.as_str()) {
+                continue;
+            }
+            let name = RepoPathComponent::new(&name_string).expect("valid file name");
+            let path = stack[top].dir.join(name);
+            if self.file_states().contains_path(&path) {
+                // Tracked files are never purged.
+                continue;
+            }
+            if file_type.is_dir() {
+                let disk_dir = entry.path();
+                // Ignore nested repos entirely, as snapshotting does.
+                if RESERVED_DIR_NAMES
+                    .iter()
+                    .any(|name| disk_dir.join(name).symlink_metadata().is_ok())
+                {
+                    continue;
+                }
+                let ignored_dir =
+                    stack[top].ignored_dir || stack[top].git_ignore.matches_dir(&path);
+                if ignored_dir && !options.include_ignored {
+                    continue;
+                }
+                if matcher.visit(&path).is_nothing() {
+                    continue;
+                }
+                let git_ignore = if ignored_dir {
+                    stack[top].git_ignore.clone()
+                } else {
+                    let contents = read_gitignore(
+                        &self.store,
+                        &self.tree,
+                        sparse_matcher.as_ref(),
+                        &disk_dir,
+                        &path,
+                        git_ignore_file_name,
+                    )
+                    .await?;
+                    if let Some(contents) = contents {
+                        let ignore_disk_path =
+                            disk_dir.join(git_ignore_file_name.as_internal_str());
+                        stack[top]
+                            .git_ignore
+                            .chain(&path, &ignore_disk_path, &contents)?
+                    } else {
+                        stack[top].git_ignore.clone()
+                    }
+                };
+                let entries = read_purge_dir(&disk_dir)?;
+                if entries.is_empty() {
+                    continue;
+                }
+                stack.push(PurgeDirFrame {
+                    dir: path,
+                    disk_dir,
+                    git_ignore,
+                    ignored_dir,
+                    removed_files: 0,
+                    entries: entries.into_iter(),
+                });
+                continue;
+            }
+            if !file_type.is_file() && !file_type.is_symlink() {
+                // Special files (FIFOs, sockets, etc.) are not tracked.
+                continue;
+            }
+            if !matcher.matches(&path) {
+                continue;
+            }
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(PurgeError::Other {
+                        message: format!("Failed to stat file {}", entry.path().display()),
+                        err: err.into(),
+                    });
+                }
+            };
+            let ignored = stack[top].ignored_dir || stack[top].git_ignore.matches_file(&path);
+            let should_purge = if ignored {
+                options.include_ignored
+            } else if !options.auto_track_matcher.matches(&path) {
+                true
+            } else if metadata.len() > options.max_new_file_size {
+                options.include_untracked_large_files
+            } else {
+                // This file should have been tracked by the snapshot. It might
+                // have been created concurrently, so leave it alone.
+                false
+            };
+            if !should_purge {
+                continue;
+            }
+            if !options.dry_run {
+                remove_purged_file(&entry.path())?;
+            }
+            stats.removed_bytes += metadata.len();
+            stats.removed_paths.push(path);
+            stack[top].removed_files += 1;
+        }
+        stats.removed_paths.sort_unstable();
+        Ok(stats)
+    }
+
     #[instrument(skip_all)]
     async fn make_fsmonitor_matcher(
         &self,
@@ -1567,6 +1745,49 @@ impl TreeState {
     }
 }
 
+struct PurgeDirFrame {
+    dir: RepoPathBuf,
+    disk_dir: PathBuf,
+    git_ignore: Arc<GitIgnoreFile>,
+    ignored_dir: bool,
+    removed_files: usize,
+    entries: std::vec::IntoIter<DirEntry>,
+}
+
+fn read_purge_dir(disk_dir: &Path) -> Result<Vec<DirEntry>, PurgeError> {
+    let mut entries: Vec<_> = fs::read_dir(disk_dir)
+        .and_then(|entries| entries.try_collect())
+        .map_err(|err| PurgeError::Other {
+            message: format!("Failed to read directory {}", disk_dir.display()),
+            err: err.into(),
+        })?;
+    entries.sort_unstable_by_key(|entry| entry.file_name());
+    Ok(entries)
+}
+
+fn remove_purged_file(disk_path: &Path) -> Result<(), PurgeError> {
+    match fs::remove_file(disk_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            // On Windows, a symlink to a directory can't be removed with
+            // remove_file().
+            if disk_path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                && fs::remove_dir(disk_path).is_ok()
+            {
+                Ok(())
+            } else {
+                Err(PurgeError::Other {
+                    message: format!("Failed to remove file {}", disk_path.display()),
+                    err: err.into(),
+                })
+            }
+        }
+    }
+}
+
 struct DirectoryToVisit<'a> {
     dir: RepoPathBuf,
     disk_dir: PathBuf,
@@ -1602,6 +1823,139 @@ struct FileSnapshotter<'a> {
     error: OnceLock<SnapshotError>,
     progress: Option<&'a SnapshotProgress<'a>>,
     max_new_file_size: u64,
+}
+
+/// Error while loading the contents of a `.gitignore` file.
+#[derive(Debug, Error)]
+enum GitIgnoreReadError {
+    #[error(transparent)]
+    Backend(#[from] BackendError),
+    #[error("Failed to read ignore patterns from file {path}")]
+    ReadFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Error accessing ignore patterns file {path}")]
+    AccessFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+impl From<GitIgnoreReadError> for SnapshotError {
+    fn from(err: GitIgnoreReadError) -> Self {
+        match err {
+            GitIgnoreReadError::Backend(err) => Self::BackendError(err),
+            GitIgnoreReadError::ReadFile { path, source } => Self::Other {
+                message: format!(
+                    "Failed to read ignore patterns from file {}",
+                    path.display()
+                ),
+                err: Box::new(source),
+            },
+            GitIgnoreReadError::AccessFile { path, source } => Self::Other {
+                message: format!("Error accessing ignore patterns file {}", path.display()),
+                err: Box::new(source),
+            },
+        }
+    }
+}
+
+impl From<GitIgnoreReadError> for PurgeError {
+    fn from(err: GitIgnoreReadError) -> Self {
+        match err {
+            GitIgnoreReadError::Backend(err) => Self::BackendError(err),
+            GitIgnoreReadError::ReadFile { path, source } => Self::Other {
+                message: format!(
+                    "Failed to read ignore patterns from file {}",
+                    path.display()
+                ),
+                err: Box::new(source),
+            },
+            GitIgnoreReadError::AccessFile { path, source } => Self::Other {
+                message: format!("Error accessing ignore patterns file {}", path.display()),
+                err: Box::new(source),
+            },
+        }
+    }
+}
+
+/// Loads the ignore file named `file_name` and returns its contents if it
+/// exists, supports sparse working copies.
+///
+/// * `disk_dir` is the directory on disk containing the ignore file
+/// * `repo_dir` is the corresponding repo directory used to acquire the
+///   fallback ignore file if it is excluded by the sparse patterns.
+/// * `file_name` is the name of the ignore file (e.g. `.gitignore`)
+///
+/// If the file isn't materialized on disk because it is excluded by the sparse
+/// patterns, it is read from the repository directory instead to make sure
+/// that ignored files are not tracked.
+///
+/// Function also applies special handling for symlinks, `.gitignore` files are
+/// only processed if they are regular files, symlinks and other filesystem
+/// entities are explicitly ignored.
+async fn read_gitignore(
+    store: &Store,
+    current_tree: &MergedTree,
+    sparse_matcher: &dyn Matcher,
+    disk_dir: &Path,
+    repo_dir: &RepoPath,
+    file_name: &RepoPathComponent,
+) -> Result<Option<Vec<u8>>, GitIgnoreReadError> {
+    let ignore_disk_path = disk_dir.join(file_name.as_internal_str());
+    match ignore_disk_path.symlink_metadata() {
+        Ok(symlink_metadata) => {
+            // TODO: If the path is excluded by the sparse patterns, the potential on-disk .gitignore file
+            // in that dir will never be snapshotted. Should we prefer the tree version in that case?
+            // Currently we match Git, which prefers on-disk content.
+            return symlink_metadata
+                .is_file()
+                .then(|| {
+                    fs::read(&ignore_disk_path).map_err(|source| GitIgnoreReadError::ReadFile {
+                        path: ignore_disk_path.clone(),
+                        source,
+                    })
+                })
+                .transpose();
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // File doesn't exist, try to read from the repo dir.
+        }
+        Err(source) => {
+            return Err(GitIgnoreReadError::AccessFile {
+                path: ignore_disk_path,
+                source,
+            });
+        }
+    }
+
+    let ignore_fallback_repo_path = repo_dir.join(file_name);
+    if sparse_matcher.matches(&ignore_fallback_repo_path) {
+        // The file should have been materialized, so its absence means it was deleted from the working copy.
+        return Ok(None);
+    }
+
+    let tree_values = current_tree.path_value(&ignore_fallback_repo_path).await?;
+    let file_id = match tree_values.as_normal() {
+        Some(TreeValue::File { id, .. }) => id,
+        None | Some(TreeValue::Symlink(_) | TreeValue::GitSubmodule(_) | TreeValue::Tree(_)) => {
+            return Ok(None);
+        }
+    };
+    let mut buf = vec![];
+    let mut reader = store.read_file(&ignore_fallback_repo_path, file_id).await?;
+    reader
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|err| BackendError::ReadFile {
+            path: ignore_fallback_repo_path,
+            id: file_id.clone(),
+            source: err.into(),
+        })?;
+    Ok(Some(buf))
 }
 
 impl FileSnapshotter<'_> {
@@ -1643,9 +1997,15 @@ impl FileSnapshotter<'_> {
         } = directory_to_visit;
 
         let git_ignore_file_name = RepoPathComponent::new(".gitignore").expect("static string");
-        if let Some(git_ignore_contents) = self
-            .read_gitignore(&disk_dir, &dir, git_ignore_file_name)
-            .block_on()?
+        if let Some(git_ignore_contents) = read_gitignore(
+            &self.tree_state.store,
+            self.current_tree,
+            self.sparse_matcher,
+            &disk_dir,
+            &dir,
+            git_ignore_file_name,
+        )
+        .block_on()?
         {
             let git_ignore_disk_path = disk_dir.join(git_ignore_file_name.as_internal_str());
             git_ignore = git_ignore.chain(&dir, &git_ignore_disk_path, &git_ignore_contents)?;
@@ -1676,93 +2036,6 @@ impl FileSnapshotter<'_> {
         let present_entries = PresentDirEntries { dirs, files };
         self.emit_deleted_files(&dir, file_states, &present_entries);
         Ok(())
-    }
-
-    /// Loads the ignore file named `file_name` and returns its contents if it
-    /// exists, supports sparse working copies.
-    ///
-    /// * `disk_dir` is the directory on disk containing the ignore file
-    /// * `repo_dir` is the corresponding repo directory used to acquire the
-    ///   fallback ignore file if it is excluded by the sparse patterns.
-    /// * `file_name` is the name of the ignore file (e.g. `.gitignore`)
-    ///
-    /// If the file isn't materialized on disk because it is excluded by the sparse
-    /// patterns, it is read from the repository directory instead to make sure
-    /// that ignored files are not tracked.
-    ///
-    /// Function also applies special handling for symlinks, `.gitignore` files are only
-    /// processed if they are regular files, symlinks and other filesystem entities are
-    /// explicitly ignored.
-    async fn read_gitignore(
-        &self,
-        disk_dir: &Path,
-        repo_dir: &RepoPath,
-        file_name: &RepoPathComponent,
-    ) -> Result<Option<Vec<u8>>, SnapshotError> {
-        let ignore_disk_path = disk_dir.join(file_name.as_internal_str());
-        match ignore_disk_path.symlink_metadata() {
-            Ok(symlink_metadata) => {
-                // TODO: If the path is excluded by the sparse patterns, the potential on-disk .gitignore file
-                // in that dir will never be snapshotted. Should we prefer the tree version in that case?
-                // Currently we match Git, which prefers on-disk content.
-                return symlink_metadata
-                    .is_file()
-                    .then(|| {
-                        fs::read(&ignore_disk_path).map_err(|err| SnapshotError::Other {
-                            message: format!(
-                                "Failed to read ignore patterns from file {}",
-                                ignore_disk_path.display()
-                            ),
-                            err: Box::new(err),
-                        })
-                    })
-                    .transpose();
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                // File doesn't exist, try to read from the repo dir.
-            }
-            Err(err) => {
-                return Err(SnapshotError::Other {
-                    message: format!(
-                        "Error accessing ignore patterns file {}",
-                        ignore_disk_path.display()
-                    ),
-                    err: Box::new(err),
-                });
-            }
-        }
-
-        let ignore_fallback_repo_path = repo_dir.join(file_name);
-        if self.sparse_matcher.matches(&ignore_fallback_repo_path) {
-            // The file should have been materialized, so its absence means it was deleted from the working copy.
-            return Ok(None);
-        }
-
-        let tree_values = self
-            .current_tree
-            .path_value(&ignore_fallback_repo_path)
-            .await?;
-        let file_id = match tree_values.as_normal() {
-            Some(TreeValue::File { id, .. }) => id,
-            None
-            | Some(TreeValue::Symlink(_) | TreeValue::GitSubmodule(_) | TreeValue::Tree(_)) => {
-                return Ok(None);
-            }
-        };
-        let mut buf = vec![];
-        let mut reader = self
-            .store()
-            .read_file(&ignore_fallback_repo_path, file_id)
-            .await?;
-        reader
-            .read_to_end(&mut buf)
-            .await
-            .map_err(|err| BackendError::ReadFile {
-                path: ignore_fallback_repo_path,
-                id: file_id.clone(),
-                source: err.into(),
-            })?;
-        Ok(Some(buf))
     }
 
     async fn process_dir_entry<'scope>(
@@ -3072,6 +3345,10 @@ impl LockedWorkingCopy for LockedLocalWorkingCopy {
         let (is_dirty, stats) = tree_state.snapshot(options).await?;
         self.tree_state_dirty |= is_dirty;
         Ok((tree_state.current_tree().clone(), stats))
+    }
+
+    async fn purge(&mut self, options: &PurgeOptions<'_>) -> Result<PurgeStats, PurgeError> {
+        self.wc.tree_state()?.purge(options).await
     }
 
     async fn check_out(&mut self, commit: &Commit) -> Result<CheckoutStats, CheckoutError> {

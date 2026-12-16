@@ -40,6 +40,9 @@ use jj_lib::store_factories::StoreInitializers;
 use jj_lib::working_copy::CheckoutError;
 use jj_lib::working_copy::CheckoutStats;
 use jj_lib::working_copy::LockedWorkingCopy;
+use jj_lib::working_copy::PurgeError;
+use jj_lib::working_copy::PurgeOptions;
+use jj_lib::working_copy::PurgeStats;
 use jj_lib::working_copy::ResetError;
 use jj_lib::working_copy::SnapshotError;
 use jj_lib::working_copy::SnapshotOptions;
@@ -250,6 +253,10 @@ impl LockedWorkingCopy for LockedConflictsWorkingCopy {
             ..options.clone()
         };
         self.inner.snapshot(&options).await
+    }
+
+    async fn purge(&mut self, options: &PurgeOptions<'_>) -> Result<PurgeStats, PurgeError> {
+        self.inner.purge(options).await
     }
 
     async fn check_out(&mut self, commit: &Commit) -> Result<CheckoutStats, CheckoutError> {

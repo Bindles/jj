@@ -66,6 +66,7 @@ use jj_lib::trailer::TrailerParseError;
 use jj_lib::transaction::TransactionCommitError;
 use jj_lib::ui_path::UiPathParseError;
 use jj_lib::view::RenameWorkspaceError;
+use jj_lib::working_copy::PurgeError;
 use jj_lib::working_copy::ResetError;
 use jj_lib::working_copy::SnapshotError;
 use jj_lib::working_copy::WorkingCopyStateError;
@@ -545,6 +546,15 @@ impl From<OpsetEvaluationError> for CommandError {
 impl From<SnapshotError> for CommandError {
     fn from(err: SnapshotError) -> Self {
         internal_error_with_message("Failed to snapshot the working copy", err)
+    }
+}
+
+impl From<PurgeError> for CommandError {
+    fn from(err: PurgeError) -> Self {
+        match err {
+            PurgeError::Unsupported => user_error(err),
+            _ => internal_error_with_message("Failed to purge untracked files", err),
+        }
     }
 }
 

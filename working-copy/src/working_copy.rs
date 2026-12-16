@@ -112,6 +112,17 @@ pub trait LockedWorkingCopy: Any + Send {
         options: &SnapshotOptions,
     ) -> Result<(MergedTree, SnapshotStats), SnapshotError>;
 
+    /// Deletes untracked files from the working copy.
+    ///
+    /// The caller should snapshot the working copy first so that files that
+    /// should be tracked are not treated as untracked.
+    ///
+    /// The default implementation returns [`PurgeError::Unsupported`].
+    async fn purge(&mut self, options: &PurgeOptions<'_>) -> Result<PurgeStats, PurgeError> {
+        let _ = options;
+        Err(PurgeError::Unsupported)
+    }
+
     /// Check out the specified commit in the working copy.
     async fn check_out(&mut self, commit: &Commit) -> Result<CheckoutStats, CheckoutError>;
 
@@ -244,6 +255,71 @@ pub enum UntrackedReason {
     },
     /// File does not match the fileset specified in snapshot.auto-track.
     FileNotAutoTracked,
+}
+
+/// Options used when purging untracked files from the working copy. Some of
+/// them may be ignored by some `WorkingCopy` implementations.
+#[derive(Clone)]
+pub struct PurgeOptions<'a> {
+    /// The `.gitignore`s to use while scanning the working copy. They typically
+    /// come from the user's configured patterns combined with per-repo
+    /// patterns.
+    pub base_ignores: Arc<GitIgnoreFile>,
+    /// Only files matching this matcher are considered for purging.
+    pub matcher: &'a dyn Matcher,
+    /// New files that match this matcher are automatically tracked by
+    /// snapshots. Untracked files that don't match it are purged by default.
+    /// Matching files that are too large are purged only if
+    /// `include_untracked_large_files` is set. Other matching files are left
+    /// alone because the snapshot should have tracked them.
+    pub auto_track_matcher: &'a dyn Matcher,
+    /// The size of the largest file that can be automatically tracked.
+    pub max_new_file_size: u64,
+    /// Whether to purge ignored files as well.
+    pub include_ignored: bool,
+    /// Whether to purge untracked files that are too large to be tracked
+    /// automatically.
+    pub include_untracked_large_files: bool,
+    /// If true, only collect the paths that would be purged without deleting
+    /// anything.
+    pub dry_run: bool,
+}
+
+/// Stats about a purge operation on a working copy.
+#[derive(Clone, Debug, Default)]
+pub struct PurgeStats {
+    /// Paths of the files that were removed (or would be removed if `dry_run`
+    /// was set), sorted by path.
+    pub removed_paths: Vec<RepoPathBuf>,
+    /// Total size in bytes of the files that were removed (or would be removed
+    /// if `dry_run` was set).
+    pub removed_bytes: u64,
+}
+
+/// An error while purging untracked files from the working copy.
+#[derive(Debug, Error)]
+pub enum PurgeError {
+    /// The working copy implementation does not support purging.
+    #[error("Purging is not supported by this working copy")]
+    Unsupported,
+    /// Reading or writing from the commit backend failed.
+    #[error(transparent)]
+    BackendError(#[from] BackendError),
+    /// Checking path with ignore patterns failed.
+    #[error(transparent)]
+    GitIgnoreError(#[from] GitIgnoreError),
+    /// Failed to load the working copy state.
+    #[error(transparent)]
+    WorkingCopyStateError(#[from] WorkingCopyStateError),
+    /// Some other error happened while purging the working copy.
+    #[error("{message}")]
+    Other {
+        /// Error message.
+        message: String,
+        /// The underlying error.
+        #[source]
+        err: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 /// Stats about a checkout operation on a working copy. All "files" mentioned

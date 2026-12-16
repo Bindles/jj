@@ -3776,6 +3776,26 @@ Discard the conflicting changes with `jj restore --from {}`.",
     Ok(())
 }
 
+/// Prints warning about explicit paths that don't match any entry.
+pub fn print_unmatched_paths<'a>(
+    ui: &Ui,
+    workspace_command: &WorkspaceCommandHelper,
+    explicit_paths: impl IntoIterator<Item = &'a RepoPath>,
+) -> io::Result<()> {
+    let explicit_paths = explicit_paths.into_iter().collect_vec();
+    if explicit_paths.is_empty() {
+        return Ok(());
+    }
+    let ui_paths = explicit_paths
+        .iter()
+        .map(|&path| workspace_command.format_file_path(path))
+        .join(", ");
+    writeln!(
+        ui.warning_default(),
+        "No matching entries for paths: {ui_paths}"
+    )
+}
+
 /// Prints warning about explicit paths that don't match any of the tree
 /// entries.
 pub async fn print_unmatched_explicit_paths<'a>(
@@ -3797,17 +3817,7 @@ pub async fn print_unmatched_explicit_paths<'a>(
             .await?;
     }
 
-    if !explicit_paths.is_empty() {
-        let ui_paths = explicit_paths
-            .iter()
-            .map(|&path| workspace_command.format_file_path(path))
-            .join(", ");
-        writeln!(
-            ui.warning_default(),
-            "No matching entries for paths: {ui_paths}"
-        )?;
-    }
-
+    print_unmatched_paths(ui, workspace_command, explicit_paths)?;
     Ok(())
 }
 

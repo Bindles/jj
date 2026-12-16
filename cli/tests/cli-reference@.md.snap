@@ -91,6 +91,7 @@ This document contains the help content for the `jj` command-line program.
 * [`jj operation show`↴](#jj-operation-show)
 * [`jj parallelize`↴](#jj-parallelize)
 * [`jj prev`↴](#jj-prev)
+* [`jj purge`↴](#jj-purge)
 * [`jj rebase`↴](#jj-rebase)
 * [`jj redo`↴](#jj-redo)
 * [`jj resolve`↴](#jj-resolve)
@@ -180,6 +181,7 @@ To get started, see the tutorial at [`jj help -k tutorial`][tutorial].
 * `operation` — Commands for working with the operation log
 * `parallelize` — Parallelize revisions by making them siblings
 * `prev` — Change the working copy revision relative to the parent revision
+* `purge` — Delete untracked files from the working copy
 * `rebase` — Move revisions to different parent(s)
 * `redo` — Redo the most recently undone operation
 * `resolve` — Resolve conflicted files with an external merge tool
@@ -2806,6 +2808,30 @@ A        A
 
    Takes precedence over config in `ui.movement.edit`; i.e. will negate `ui.movement.edit = true`
 * `--conflict` — Jump to the previous conflicted ancestor
+
+
+
+## `jj purge`
+
+Delete untracked files from the working copy
+
+The working copy is snapshotted before files are purged, so files that should be tracked are not deleted. Files that are still untracked afterwards are purged, including files that don't match the `snapshot.auto-track` fileset.
+
+By default, ignored files are left alone. Untracked files that match `snapshot.auto-track` but are too large to be tracked automatically are also left alone. Use `--ignored` or `--untracked-large-files` to purge them too.
+
+Directories that become empty after purging are removed as well. This command permanently deletes files; it cannot be undone with `jj undo`.
+
+**Usage:** `jj purge [OPTIONS] [FILESETS]...`
+
+###### **Arguments:**
+
+* `<FILESETS>` — Only purge files matching these paths
+
+###### **Options:**
+
+* `--ignored` — Purge ignored files as well
+* `--untracked-large-files` — Purge untracked files that match `snapshot.auto-track` but are too large to be tracked automatically
+* `--dry-run` — Show which files would be purged without deleting them
 
 
 
