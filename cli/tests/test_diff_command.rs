@@ -944,6 +944,53 @@ fn test_diff_renamed_file_and_dir() {
 }
 
 #[test]
+fn test_diff_summary_path_filter_keeps_copy_detection() {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+
+    work_dir.write_file("old", "content1\n");
+    work_dir.write_file("kept", "content2\n");
+    work_dir.write_file("copy-src", "copy1\ncopy2\ncopy3\n");
+    work_dir.run_jj(["new"]).success();
+    work_dir.remove_file("old");
+    work_dir.write_file("new", "content1\n");
+    work_dir.write_file("kept", "content2 modified\n");
+    work_dir.write_file("copy-src", "copy1\ncopy2\ncopy3\nsource\n");
+    work_dir.write_file("copy-dst", "copy1\ncopy2\ncopy3\n");
+
+    // Rename detection still finds the source when only the target is selected.
+    let output = work_dir.run_jj(["diff", "--summary", "new"]);
+    insta::assert_snapshot!(output, @"
+    R {old => new}
+    [EOF]
+    ");
+    // Copy detection still finds the source when only the target is selected.
+    let output = work_dir.run_jj(["diff", "--summary", "copy-dst"]);
+    insta::assert_snapshot!(output, @"
+    C {copy-src => copy-dst}
+    [EOF]
+    ");
+    // Selecting only the old path shows the deletion.
+    let output = work_dir.run_jj(["diff", "--summary", "old"]);
+    insta::assert_snapshot!(output, @"
+    D old
+    [EOF]
+    ");
+    // Selecting a modified file skips copy detection and shows the modification.
+    let output = work_dir.run_jj(["diff", "--summary", "kept"]);
+    insta::assert_snapshot!(output, @"
+    M kept
+    [EOF]
+    ");
+    let output = work_dir.run_jj(["diff", "--summary", "copy-src"]);
+    insta::assert_snapshot!(output, @"
+    M copy-src
+    [EOF]
+    ");
+}
+
+#[test]
 fn test_diff_bad_args() {
     let test_env = TestEnvironment::default();
     test_env.run_jj_in(".", ["git", "init", "repo"]).success();

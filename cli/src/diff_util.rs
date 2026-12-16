@@ -17,7 +17,6 @@ use std::cmp::max;
 use std::cmp::min;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::future;
 use std::io;
 use std::iter;
 use std::ops::Range;
@@ -73,6 +72,7 @@ use jj_lib::files::DiffLineHunkSide;
 use jj_lib::files::DiffLineIterator;
 use jj_lib::files::DiffLineNumber;
 use jj_lib::matchers::Matcher;
+use jj_lib::matchers::Visit;
 use jj_lib::merge::Diff;
 use jj_lib::merge::Merge;
 use jj_lib::merge::MergeBuilder;
@@ -664,8 +664,15 @@ impl<'a> DiffRenderer<'a> {
         let to_tree = commit.tree();
         let mut copy_records = CopyRecords::default();
         for parent_id in commit.parent_ids() {
-            let records =
-                get_copy_records(self.repo.store(), parent_id, commit.id(), matcher).await?;
+            let records = get_copy_records(
+                self.repo.store(),
+                &from_tree,
+                &to_tree,
+                parent_id,
+                commit.id(),
+                matcher,
+            )
+            .await?;
             copy_records.add_records(records);
         }
         self.show_diff(
@@ -707,19 +714,38 @@ pub async fn check_diff_revset_has_no_gaps(
     Ok(())
 }
 
+/// Gets copy records for `root..head`, limited to files that are relevant to
+/// the diff between `from_tree` and `to_tree` under `matcher`.
 pub async fn get_copy_records(
     store: &Store,
+    from_tree: &MergedTree,
+    to_tree: &MergedTree,
     root: &CommitId,
     head: &CommitId,
     matcher: &dyn Matcher,
 ) -> BackendResult<Vec<CopyRecord>> {
-    // TODO: teach backend about matching path prefixes?
-    let stream = store.get_copy_records(None, root, head)?;
-    // TODO: test record.source as well? should be AND-ed or OR-ed?
-    stream
-        .try_filter(|record| future::ready(matcher.matches(&record.target)))
-        .try_collect()
-        .await
+    // If the matcher matches everything, use the backend's unfiltered path
+    // without scanning the diff first.
+    if matcher.visit(RepoPath::root()) == Visit::AllRecursively {
+        let stream = store.get_copy_records(None, root, head)?;
+        return stream.try_collect().await;
+    }
+    // Copy and rename records are only reported for files that were added to
+    // `to_tree`. Collect the matching added files so the backend can avoid
+    // running similarity checks over unrelated files in the trees.
+    let mut target_paths = Vec::new();
+    let mut diff_stream = from_tree.diff(to_tree, matcher);
+    while let Some(entry) = diff_stream.next().await {
+        let values = entry.values?;
+        if values.before.is_absent() && values.after.is_file_like() {
+            target_paths.push(entry.path);
+        }
+    }
+    if target_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stream = store.get_copy_records(Some(&target_paths), root, head)?;
+    stream.try_collect().await
 }
 
 /// Renders diffs between `contents` in the specified `formats`.

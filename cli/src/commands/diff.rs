@@ -135,7 +135,15 @@ pub(crate) async fn cmd_diff(
         from_tree = from.tree();
         to_tree = to.tree();
 
-        let records = get_copy_records(repo.store(), from.id(), to.id(), &matcher).await?;
+        let records = get_copy_records(
+            repo.store(),
+            &from_tree,
+            &to_tree,
+            from.id(),
+            to.id(),
+            &matcher,
+        )
+        .await?;
         copy_records.add_records(records);
     } else {
         let revision_args = args
@@ -170,7 +178,15 @@ pub(crate) async fn cmd_diff(
 
         for p in &parents {
             for to in &heads {
-                let records = get_copy_records(repo.store(), p.id(), to.id(), &matcher).await?;
+                let records = get_copy_records(
+                    repo.store(),
+                    &from_tree,
+                    &to_tree,
+                    p.id(),
+                    to.id(),
+                    &matcher,
+                )
+                .await?;
                 copy_records.add_records(records);
             }
         }

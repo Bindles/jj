@@ -95,9 +95,15 @@ pub(crate) async fn cmd_status(
             if status.has_any_tracked_changes() {
                 let mut copy_records = CopyRecords::default();
                 for parent in &status.parents {
-                    let records =
-                        get_copy_records(repo.store(), parent.id(), status.commit.id(), &matcher)
-                            .await?;
+                    let records = get_copy_records(
+                        repo.store(),
+                        &status.parent_tree,
+                        &status.tree,
+                        parent.id(),
+                        status.commit.id(),
+                        &matcher,
+                    )
+                    .await?;
                     copy_records.add_records(records);
                 }
                 let diff_renderer = workspace_command.diff_renderer(vec![DiffFormat::Summary]);

@@ -1077,6 +1077,56 @@ fn to_invalid_utf8_err(source: Utf8Error, id: &impl ObjectId) -> BackendError {
     }
 }
 
+fn make_copy_record(
+    source_location: &gix::bstr::BStr,
+    source_entry_mode: gix::objs::tree::EntryMode,
+    source_id: &gix::hash::oid,
+    dest_location: &gix::bstr::BStr,
+    dest_entry_mode: gix::objs::tree::EntryMode,
+    root_id: &CommitId,
+    head_id: &CommitId,
+) -> BackendResult<Option<CopyRecord>> {
+    // TODO: Renamed symlinks cannot be returned because CopyRecord
+    // expects `source_file: FileId`.
+    if !source_entry_mode.is_blob() || !dest_entry_mode.is_blob() {
+        return Ok(None);
+    }
+    let source =
+        str::from_utf8(source_location).map_err(|err| to_invalid_utf8_err(err, root_id))?;
+    let dest = str::from_utf8(dest_location).map_err(|err| to_invalid_utf8_err(err, head_id))?;
+    Ok(Some(CopyRecord {
+        target: RepoPathBuf::from_internal_string(dest)
+            .map_err(|err| to_read_object_err(err, head_id))?,
+        target_commit: head_id.clone(),
+        source: RepoPathBuf::from_internal_string(source)
+            .map_err(|err| to_read_object_err(err, root_id))?,
+        source_file: FileId::from_bytes(source_id.as_bytes()),
+        source_commit: root_id.clone(),
+    }))
+}
+
+/// A leaf change that can be fed to gix's rewrite tracker.
+#[derive(Clone, Debug)]
+struct TrackedCopyChange {
+    kind: gix::diff::rewrites::tracker::ChangeKind,
+    id: gix::ObjectId,
+    entry_mode: gix::objs::tree::EntryMode,
+}
+
+impl gix::diff::rewrites::tracker::Change for TrackedCopyChange {
+    fn id(&self) -> Option<&gix::hash::oid> {
+        (!self.id.is_null()).then_some(self.id.as_ref())
+    }
+
+    fn kind(&self) -> gix::diff::rewrites::tracker::ChangeKind {
+        self.kind
+    }
+
+    fn entry_mode(&self) -> gix::objs::tree::EntryMode {
+        self.entry_mode
+    }
+}
+
 fn import_extra_metadata_entries_from_heads(
     git_repo: &gix::Repository,
     mut_table: &mut MutableTable,
@@ -1494,75 +1544,177 @@ impl Backend for GitBackend {
         let repo = self.git_repo();
         let root_tree = self.read_tree_for_commit(&repo, root_id)?;
         let head_tree = self.read_tree_for_commit(&repo, head_id)?;
+        let rewrites = gix::diff::Rewrites {
+            copies: Some(gix::diff::rewrites::Copies {
+                source: gix::diff::rewrites::CopySource::FromSetOfModifiedFiles,
+                percentage: Some(0.5),
+            }),
+            percentage: Some(0.5),
+            limit: 1000,
+            track_empty: false,
+        };
 
-        let change_to_copy_record =
-            |change: gix::object::tree::diff::Change| -> BackendResult<Option<CopyRecord>> {
-                let gix::object::tree::diff::Change::Rewrite {
-                    source_location,
-                    source_entry_mode,
-                    source_id,
-                    entry_mode: dest_entry_mode,
-                    location: dest_location,
-                    ..
-                } = change
-                else {
-                    return Ok(None);
+        let Some(paths) = paths else {
+            let change_to_copy_record =
+                |change: gix::object::tree::diff::Change| -> BackendResult<Option<CopyRecord>> {
+                    let gix::object::tree::diff::Change::Rewrite {
+                        source_location,
+                        source_entry_mode,
+                        source_id,
+                        entry_mode: dest_entry_mode,
+                        location: dest_location,
+                        ..
+                    } = change
+                    else {
+                        return Ok(None);
+                    };
+                    make_copy_record(
+                        source_location,
+                        source_entry_mode,
+                        source_id.as_ref(),
+                        dest_location,
+                        dest_entry_mode,
+                        root_id,
+                        head_id,
+                    )
                 };
-                // TODO: Renamed symlinks cannot be returned because CopyRecord
-                // expects `source_file: FileId`.
-                if !source_entry_mode.is_blob() || !dest_entry_mode.is_blob() {
-                    return Ok(None);
-                }
 
-                let source = str::from_utf8(source_location)
-                    .map_err(|err| to_invalid_utf8_err(err, root_id))?;
-                let dest = str::from_utf8(dest_location)
-                    .map_err(|err| to_invalid_utf8_err(err, head_id))?;
+            let mut records: Vec<BackendResult<CopyRecord>> = Vec::new();
+            root_tree
+                .changes()
+                .map_err(|err| BackendError::Other(err.into()))?
+                .options(|opts| {
+                    opts.track_path().track_rewrites(Some(rewrites));
+                })
+                .for_each_to_obtain_tree_with_cache(
+                    &head_tree,
+                    &mut self.new_diff_platform()?,
+                    |change| {
+                        match change_to_copy_record(change) {
+                            Ok(None) => {}
+                            Ok(Some(change)) => records.push(Ok(change)),
+                            Err(err) => records.push(Err(err)),
+                        }
+                        Ok(gix::object::tree::diff::Action::Continue(()))
+                    },
+                )
+                .map_err(|err| BackendError::Other(err.into()))?;
+            return Ok(futures::stream::iter(records).boxed());
+        };
 
-                let target = RepoPathBuf::from_internal_string(dest)
-                    .map_err(|err| to_read_object_err(err, head_id))?;
-                if !paths.is_none_or(|paths| paths.contains(&target)) {
-                    return Ok(None);
-                }
+        // Rename and copy records are only reported for files that were added
+        // to `head_tree`. Feed only the requested added files to the rewrite
+        // tracker as destinations, so similarity checks don't scale with the
+        // number of unrelated modified files in the commit.
+        let wanted_paths: HashSet<&str> = paths
+            .iter()
+            .map(|path| path.as_internal_file_string())
+            .collect();
+        if wanted_paths.is_empty() {
+            return Ok(futures::stream::empty().boxed());
+        }
 
-                Ok(Some(CopyRecord {
-                    target,
-                    target_commit: head_id.clone(),
-                    source: RepoPathBuf::from_internal_string(source)
-                        .map_err(|err| to_read_object_err(err, root_id))?,
-                    source_file: FileId::from_bytes(source_id.as_bytes()),
-                    source_commit: root_id.clone(),
-                }))
-            };
-
-        let mut records: Vec<BackendResult<CopyRecord>> = Vec::new();
+        let mut tracks: gix::diff::rewrites::Tracker<TrackedCopyChange> =
+            gix::diff::rewrites::Tracker::new(rewrites);
+        let mut platform = self.new_diff_platform()?;
         root_tree
             .changes()
             .map_err(|err| BackendError::Other(err.into()))?
             .options(|opts| {
-                opts.track_path().track_rewrites(Some(gix::diff::Rewrites {
-                    copies: Some(gix::diff::rewrites::Copies {
-                        source: gix::diff::rewrites::CopySource::FromSetOfModifiedFiles,
-                        percentage: Some(0.5),
-                    }),
-                    percentage: Some(0.5),
-                    limit: 1000,
-                    track_empty: false,
-                }));
+                opts.track_path().track_rewrites(None);
             })
-            .for_each_to_obtain_tree_with_cache(
-                &head_tree,
-                &mut self.new_diff_platform()?,
-                |change| {
-                    match change_to_copy_record(change) {
-                        Ok(None) => {}
-                        Ok(Some(change)) => records.push(Ok(change)),
-                        Err(err) => records.push(Err(err)),
+            .for_each_to_obtain_tree_with_cache(&head_tree, &mut platform, |change| {
+                use gix::diff::rewrites::tracker::ChangeKind;
+
+                let (tracked_change, location) = match change {
+                    gix::object::tree::diff::Change::Addition {
+                        location,
+                        entry_mode,
+                        id,
+                        ..
+                    } => {
+                        if entry_mode.is_tree()
+                            || !str::from_utf8(location)
+                                .is_ok_and(|path| wanted_paths.contains(path))
+                        {
+                            return Ok(gix::object::tree::diff::Action::Continue(()));
+                        }
+                        let tracked_change = TrackedCopyChange {
+                            kind: ChangeKind::Addition,
+                            id: id.detach(),
+                            entry_mode,
+                        };
+                        (tracked_change, location)
                     }
-                    Ok(gix::object::tree::diff::Action::Continue(()))
-                },
-            )
+                    gix::object::tree::diff::Change::Deletion {
+                        location,
+                        entry_mode,
+                        id,
+                        ..
+                    } => {
+                        if entry_mode.is_tree() {
+                            return Ok(gix::object::tree::diff::Action::Continue(()));
+                        }
+                        let tracked_change = TrackedCopyChange {
+                            kind: ChangeKind::Deletion,
+                            id: id.detach(),
+                            entry_mode,
+                        };
+                        (tracked_change, location)
+                    }
+                    gix::object::tree::diff::Change::Modification {
+                        location,
+                        previous_entry_mode,
+                        previous_id,
+                        ..
+                    } => {
+                        if previous_entry_mode.is_tree() {
+                            return Ok(gix::object::tree::diff::Action::Continue(()));
+                        }
+                        let tracked_change = TrackedCopyChange {
+                            kind: ChangeKind::Modification,
+                            id: previous_id.detach(),
+                            entry_mode: previous_entry_mode,
+                        };
+                        (tracked_change, location)
+                    }
+                    gix::object::tree::diff::Change::Rewrite { .. } => {
+                        unreachable!("rewrite tracking is disabled")
+                    }
+                };
+                tracks.try_push_change(tracked_change, location);
+                Ok(gix::object::tree::diff::Action::Continue(()))
+            })
             .map_err(|err| BackendError::Other(err.into()))?;
+
+        let mut records: Vec<BackendResult<CopyRecord>> = Vec::new();
+        tracks
+            .emit(
+                |dest, source| {
+                    if let Some(source) = source {
+                        let record = make_copy_record(
+                            source.location,
+                            source.entry_mode,
+                            source.change.id.as_ref(),
+                            dest.location,
+                            dest.change.entry_mode,
+                            root_id,
+                            head_id,
+                        );
+                        match record {
+                            Ok(None) => {}
+                            Ok(Some(record)) => records.push(Ok(record)),
+                            Err(err) => records.push(Err(err)),
+                        }
+                    }
+                    std::ops::ControlFlow::Continue(())
+                },
+                &mut platform,
+                &repo.objects,
+                |_push| Ok::<(), std::convert::Infallible>(()),
+                Default::default(),
+            )
+            .map_err(|err| BackendError::Other(Box::new(err)))?;
         Ok(futures::stream::iter(records).boxed())
     }
 

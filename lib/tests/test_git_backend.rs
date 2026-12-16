@@ -424,6 +424,91 @@ fn test_copy_detection_file_and_dir() -> TestResult {
             "c/file".to_owned() => "c".to_owned(),
         }
     );
+    assert_eq!(
+        get_copy_records(
+            repo.store(),
+            Some(&[repo_path_buf("a/file"), repo_path_buf("c/file")]),
+            &commit_a,
+            &commit_b,
+        ),
+        hashmap! {
+            "a/file".to_owned() => "b/file".to_owned(),
+            "c/file".to_owned() => "c".to_owned(),
+        }
+    );
+    // Deleted files are copy sources, but not targets.
+    assert_eq!(
+        get_copy_records(
+            repo.store(),
+            Some(&[repo_path_buf("a"), repo_path_buf("b/file")]),
+            &commit_a,
+            &commit_b,
+        ),
+        HashMap::default()
+    );
+    Ok(())
+}
+
+#[test]
+fn test_copy_detection_path_filter() -> TestResult {
+    let test_repo = TestRepo::init_with_backend(TestRepoBackend::Git);
+    let repo = &test_repo.repo;
+
+    let mut tx = repo.start_transaction();
+    let commit_a = make_commit(
+        &mut tx,
+        vec![repo.store().root_commit_id().clone()],
+        &[
+            (repo_path("file0"), "one\ntwo\nthree\nfour\nfive\n"),
+            (repo_path("file1"), "unrelated content\n"),
+        ],
+    );
+    // Modify file0 and add a copy of its previous contents at file2.
+    let commit_b = make_commit(
+        &mut tx,
+        vec![commit_a.id().clone()],
+        &[
+            (repo_path("file0"), "one\ntwo\nthree\nfour\nfive\nsix\n"),
+            (repo_path("file1"), "unrelated content\n"),
+            (repo_path("file2"), "one\ntwo\nthree\nfour\nfive\n"),
+        ],
+    );
+
+    let store = repo.store();
+    assert_eq!(
+        get_copy_records(store, None, &commit_a, &commit_b),
+        HashMap::from([("file2".to_string(), "file0".to_string())])
+    );
+    assert_eq!(
+        get_copy_records(store, Some(&[repo_path_buf("file2")]), &commit_a, &commit_b,),
+        HashMap::from([("file2".to_string(), "file0".to_string())])
+    );
+    assert_eq!(
+        get_copy_records(
+            store,
+            Some(&[repo_path_buf("file0"), repo_path_buf("file1")]),
+            &commit_a,
+            &commit_b,
+        ),
+        HashMap::default()
+    );
+    assert_eq!(
+        get_copy_records(
+            store,
+            Some(&[
+                repo_path_buf("file1"),
+                repo_path_buf("file2"),
+                repo_path_buf("missing"),
+            ]),
+            &commit_a,
+            &commit_b,
+        ),
+        HashMap::from([("file2".to_string(), "file0".to_string())])
+    );
+    assert_eq!(
+        get_copy_records(store, Some(&[]), &commit_a, &commit_b),
+        HashMap::default()
+    );
     Ok(())
 }
 
